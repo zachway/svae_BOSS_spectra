@@ -56,4 +56,10 @@ docs/_build/
 data/*
 
 # exception to the rule
-!data/.gitkeep 
+!data/.gitkeep
+
+# Models — weights, checkpoints, logs (never commit these)
+models/
+*.pt
+*.pth
+slurm-*.out 

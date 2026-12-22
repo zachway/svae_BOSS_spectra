@@ -7,6 +7,7 @@ import numpy as np
 
 from joblib import Parallel, delayed
 import multiprocessing
+import os
 
 APOGEE_XP_XMATCH_PATH = 'data/xp_apogee_cat.h5'
 f = h5py.File(APOGEE_XP_XMATCH_PATH,'r')['__astropy_table__']
@@ -38,7 +39,8 @@ def get_corrs(gdr3_source_id):
 
     return bp_corr_i,rp_corr_i
 
-num_cores = multiprocessing.cpu_count() - 1
+num_cores = -1
+print('Using all available CPUs for get_corrs: n_jobs=%s' % num_cores)
 results = Parallel(n_jobs=num_cores)(delayed(get_corrs)(gdr3_source_id) for gdr3_source_id in tqdm(ids))
 
 bp_corrs = [result[0] for result in results]

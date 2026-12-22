@@ -1,7 +1,22 @@
+import os
 import torch
 import numpy as np
 import h5py
 import sys
+
+def get_allocated_thread_count():
+    cpus_on_node = os.environ.get('SLURM_CPUS_ON_NODE', '')
+    if cpus_on_node:
+        cpus_on_node = cpus_on_node.split('(')[0]
+        if cpus_on_node.isdigit():
+            return int(cpus_on_node)
+    return os.cpu_count() or 1
+
+thread_count = get_allocated_thread_count()
+print('Configured CPU threads:', thread_count)
+
+torch.set_num_threads(thread_count)
+torch.set_num_interop_threads(thread_count)
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print('Using %s' % device)

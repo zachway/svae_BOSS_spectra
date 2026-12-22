@@ -1,0 +1,146 @@
+import os
+import argparse
+import torch
+import torch.distributed as dist
+import numpy as np
+import h5py
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--latent_dim', type=int, required=True)
+parser.add_argument('--layers', type=str, required=True, help='Comma-separated hidden layer sizes, e.g. "1024,256,64"')
+parser.add_argument('--output_direc', type=str, required=True)
+parser.add_argument('--epochs', type=int, default=2000)
+parser.add_argument('--patience', type=int, default=300, help='Early stopping patience (0=disabled)')
+parser.add_argument('--lr', type=float, default=1e-4)
+parser.add_argument('--batch_size', type=int, default=512)
+parser.add_argument('--data_path', type=str,
+                    default='/home/way/mdwarf_VAC/mdwarf-contin-standardization-1.0.0.h5',
+                    help='BOSS M-dwarf spectra HDF5 file')
+parser.add_argument('--good_idx_path', type=str,
+                    default='/home/way/mdwarf_VAC/N_SPEC_SELECT_VAC_chi2_mask.csv',
+                    help='Row indices of spectra that pass the wPCA chi2 cut')
+args = parser.parse_args()
+
+intermediate_layers = [int(x) for x in args.layers.split(',')]
+
+def get_allocated_thread_count():
+    cpus_on_node = os.environ.get('SLURM_CPUS_ON_NODE', '')
+    if cpus_on_node:
+        cpus_on_node = cpus_on_node.split('(')[0]
+        if cpus_on_node.isdigit():
+            return int(cpus_on_node)
+    return os.cpu_count() or 1
+
+thread_count = get_allocated_thread_count()
+print('Configured CPU threads:', thread_count, flush=True)
+
+rank = int(os.environ.get('SLURM_PROCID', 0))
+world_size = int(os.environ.get('SLURM_NTASKS', 1))
+
+if world_size > 1:
+    dist.init_process_group(backend='gloo', init_method='env://', rank=rank, world_size=world_size)
+
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+if rank == 0:
+    print(f'Using {device}, world_size={world_size}', flush=True)
+    print(f'Config: latent_dim={args.latent_dim}, layers={intermediate_layers}', flush=True)
+
+torch.set_num_threads(thread_count)
+
+lr_min = 1e-8
+check_every_n_epochs = 0  # rely on early stopping instead
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from xp_vae.model import ScatterVAE
+model = ScatterVAE(device=device, latent_dim=args.latent_dim, intermediate_layers=intermediate_layers).to(device)
+model.optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+
+if rank == 0: print("Opening spectra...", flush=True)
+BOSS_NORM_PATH = args.data_path
+f = h5py.File(BOSS_NORM_PATH, 'r')
+
+if rank == 0: print("Loading good indices from wPCA chi2 mask...", flush=True)
+GOOD_IDX_PATH = args.good_idx_path
+good_indices = np.sort(np.loadtxt(GOOD_IDX_PATH, dtype=int))
+if rank == 0: print(f'{len(good_indices)} good spectra selected', flush=True)
+
+n_good = len(good_indices)
+chunk = n_good // world_size
+start = rank * chunk
+end = start + chunk if rank < world_size - 1 else n_good
+rank_good = good_indices[start:end]
+flux = f['spectra']['flux'][rank_good]
+ivar = f['spectra']['ivar'][rank_good]
+continuum = f['spectra']['continuum_mdwarf'][rank_good]
+
+nan_mask = (np.sum(~np.isnan(flux), axis=-1).astype('bool')) * \
+           (np.sum(~np.isnan(ivar), axis=-1).astype('bool')) * \
+           (np.sum(~np.isnan(continuum), axis=-1).astype('bool'))
+flux = flux[nan_mask]
+ivar = ivar[nan_mask]
+continuum = continuum[nan_mask]
+
+n_pixels = flux.shape[1]
+z_ivar_mask = ~(np.sum((ivar == 0), axis=-1) > n_pixels / 4)
+flux = flux[z_ivar_mask]
+ivar = ivar[z_ivar_mask]
+continuum = continuum[z_ivar_mask]
+
+flux_n = flux / continuum
+ivar_n = ivar * continuum ** 2
+
+stats = torch.tensor([np.nanquantile(flux_n, 0.84) - np.nanquantile(flux_n, 0.16), np.nanmean(flux_n)], dtype=torch.float64)
+if world_size > 1:
+    dist.broadcast(stats, src=0)
+fake_sig, mean = stats[0].item(), stats[1].item()
+
+flux_n = (flux_n - mean) / fake_sig
+ivar_n = ivar_n * fake_sig ** 2
+
+if rank == 0:
+    import json, pathlib
+    pathlib.Path(args.output_direc).mkdir(parents=True, exist_ok=True)
+    with open(f'{args.output_direc}/norm_stats.json', 'w') as _f:
+        json.dump({'fake_sig': fake_sig, 'mean': mean}, _f, indent=4)
+
+outlier_mask = (flux_n - np.mean(flux_n) > 10) | (flux_n - np.mean(flux_n) < -10)
+ivar_n[outlier_mask] = 0.
+
+low_mask = (ivar_n < 10 ** -3)
+ivar_n[low_mask] = 0.
+
+ivar_upper = np.percentile(ivar_n[ivar_n > 0], 99)
+ivar_n = np.clip(ivar_n, 0, ivar_upper)
+
+bad_pixel_mask = ~np.isfinite(flux_n) | ~np.isfinite(ivar_n)
+ivar_n[bad_pixel_mask] = 0.
+flux_n[bad_pixel_mask] = 0.
+
+if rank == 0: print(f'Rank {rank}: {flux_n.shape[0]} spectra', flush=True)
+if world_size > 1:
+    dist.barrier()
+
+# single cosine decay — no warm restarts to avoid the destabilisation seen in long runs
+lr_scheduler = lambda optimizer, last_epoch=-1: torch.optim.lr_scheduler.CosineAnnealingLR(
+    optimizer, T_max=args.epochs, eta_min=lr_min, last_epoch=last_epoch
+)
+
+if rank == 0: print("Fitting model...", flush=True)
+model.fit(flux_n, ivar_n,
+          epochs=args.epochs,
+          lr_scheduler=lr_scheduler,
+          batch_size=args.batch_size,
+          val_batchsize_factor=1,
+          checkpoint_every_n_epochs=check_every_n_epochs,
+          early_stopping_patience=args.patience,
+          output_direc=args.output_direc,
+          terminate_on_nan=True,
+          rank=rank,
+          world_size=world_size)
+
+if rank == 0:
+    print("Training complete. Best model saved to best/", flush=True)
+
+if world_size > 1:
+    dist.destroy_process_group()

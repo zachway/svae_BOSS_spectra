@@ -1,13 +1,31 @@
 #!/bin/bash
 #SBATCH --partition=normal
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=176
-#SBATCH --nodes=1
+#SBATCH --nodes=30
+#SBATCH --ntasks=30
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=32
 
 echo Activating environment
-source /home/way/MDwarf_Continuum/auto_encoder/ae_mdwarf/bin/activate
-echo Setting up OpenMP
-export OMP_NUM_THREADS=176
+source /home/way/miniconda3/etc/profile.d/conda.sh
+conda activate ae_mdwarf
+
+echo Determining CPU allocation
+CPUS_ON_NODE="${SLURM_CPUS_ON_NODE%%(*}"
+if [ -z "$CPUS_ON_NODE" ]; then
+    CPUS_ON_NODE=$(nproc)
+fi
+
+echo "Setting up OpenMP / thread pools for ${CPUS_ON_NODE} CPUs on node"
+export OMP_NUM_THREADS="$CPUS_ON_NODE"
+export MKL_NUM_THREADS="$CPUS_ON_NODE"
+export OPENBLAS_NUM_THREADS="$CPUS_ON_NODE"
+export VECLIB_MAXIMUM_THREADS="$CPUS_ON_NODE"
+export NUMEXPR_NUM_THREADS="$CPUS_ON_NODE"
+export TORCH_NUM_THREADS="$CPUS_ON_NODE"
+export OMP_PLACES=threads
+
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
+export MASTER_PORT=29500
 
 echo Running python
-python -u -W ignore train_normed_BOSS.py
+srun python -u -W ignore train_normed_BOSS.py
