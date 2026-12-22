@@ -45,7 +45,7 @@ BOSS model, which only produces the reconstruction. The class is still called
 ## 2. Install
 
 ```bash
-git clone https://github.com/zachway1996/svae_BOSS_spectra.git
+git clone https://github.com/zachway/svae_BOSS_spectra.git
 cd svae_BOSS_spectra
 
 conda create -n svae_boss python=3.11
